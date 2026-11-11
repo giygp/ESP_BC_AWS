@@ -69,7 +69,7 @@ char user_cli_data_subscribe_topic[64] = {0};
 char user_cli_data_publish_topic[64] = {0};
 char ota_upgrade_subscribe_topic[64] = {0};
 char mqtt_connect_aliyun_url[64] = {0};
-char mqtt_connect_aws_url[64] = {0};
+/* AWS IoT 地址不再用全局变量硬编码：从 flash（NVS config_cfg/aws_url）读取，见 aws_mqtt_server() */
 /** mqtts://host:端口（文档：8883 自签 CA / 1883+TLS 等与控制台一致），生命周期需覆盖 MQTT 客户端存续期 */
 static char s_mqtt_uri[128];
 static uint8_t s_aws_mqtt_mode = 0;
@@ -158,6 +158,7 @@ static const char s_mqtt_ca_cert[] =
 
 extern char last_saved_ssid[32];
 extern char last_saved_passwd[64];
+extern char last_saved_aws_url[96];
 
 
 /* 将传感器 CLI 回包转义为 JSON 字符串安全内容（\r\n → \n，" \ 转义） */
@@ -382,7 +383,8 @@ static void event_handler(void *arg, esp_event_base_t event_base,
         }
         if (get_one_key_config_wifi_status() ||
             strcmp((char *)last_saved_ssid, (char *)device_info->wifi.one_key_config.ssid) != 0 ||
-            strcmp((char *)last_saved_passwd, (char *)device_info->wifi.one_key_config.passwd) != 0)
+            strcmp((char *)last_saved_passwd, (char *)device_info->wifi.one_key_config.passwd) != 0 ||
+            strcmp(last_saved_aws_url, device_info->aws_url) != 0)
         {
             wifi_link_event_id = wifi_ok;
             BaseType_t xStatus = xQueueSend(device_info->wifi.one_key_config.xQueue, &wifi_link_event_id, 0);
@@ -395,10 +397,13 @@ static void event_handler(void *arg, esp_event_base_t event_base,
             ESP_ERROR_CHECK(nvs_open("config_cfg", NVS_READWRITE, &nvs_config_handler));
             ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiSsid", device_info->wifi.one_key_config.ssid));
 		    ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiPasswd", device_info->wifi.one_key_config.passwd));
+            ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_url", device_info->aws_url));
             ESP_ERROR_CHECK(nvs_commit(nvs_config_handler));
 	        nvs_close(nvs_config_handler);
             strncpy(last_saved_ssid, (char *)device_info->wifi.one_key_config.ssid, sizeof(last_saved_ssid));
             strncpy(last_saved_passwd, (char *)device_info->wifi.one_key_config.passwd, sizeof(last_saved_passwd));
+            strncpy(last_saved_aws_url, device_info->aws_url, sizeof(last_saved_aws_url) - 1);
+            last_saved_aws_url[sizeof(last_saved_aws_url) - 1] = '\0';
             printf("last_saved_ssid = %s\r\n",last_saved_ssid);
         }
     }
@@ -922,17 +927,25 @@ void aws_mqtt_server(void)
     }
 
     s_aws_mqtt_mode = 1;
-    strncpy(mqtt_connect_aws_url, "airykrld1d7awu3.ats.iot.cn-north-1.amazonaws.com.cn",
-            sizeof(mqtt_connect_aws_url) - 1);
-    mqtt_connect_aws_url[sizeof(mqtt_connect_aws_url) - 1] = '\0';
+
+    /* AWS IoT 地址从 flash（NVS config_cfg/aws_url）读取，不再硬编码。
+     * 兼容 APP 下发三种格式：纯域名(补默认端口8883) / host:port / 完整 mqtts:// URI */
+    const char *aws_url = device_info->aws_url;
+    int uri_len;
+    if (strncmp(aws_url, "mqtts://", 8) == 0 || strncmp(aws_url, "mqtt://", 7) == 0) {
+        uri_len = snprintf(s_mqtt_uri, sizeof(s_mqtt_uri), "%s", aws_url);
+    } else if (strchr(aws_url, ':') != NULL) {
+        uri_len = snprintf(s_mqtt_uri, sizeof(s_mqtt_uri), "mqtts://%s", aws_url);
+    } else {
+        uri_len = snprintf(s_mqtt_uri, sizeof(s_mqtt_uri), "mqtts://%s:%d", aws_url, 8883);
+    }
+    if (uri_len >= (int)sizeof(s_mqtt_uri)) {
+        ESP_LOGE(TAG, "aws_url too long, mqtt uri truncated");
+    }
 
     snprintf(clientid, sizeof(clientid), "%s", device_info->id);
 
-    if (snprintf(s_mqtt_uri, sizeof(s_mqtt_uri), "mqtts://%s:%d",
-                 mqtt_connect_aws_url, 8883) >= (int)sizeof(s_mqtt_uri)) {
-        ESP_LOGE(TAG, "mqtt uri too long");
-    }
-    ESP_LOGI(TAG, "AWS IoT uri=%s clientid=%s", s_mqtt_uri, clientid);
+    ESP_LOGI(TAG, "AWS IoT uri=%s (aws_url=%s) clientid=%s", s_mqtt_uri, aws_url, clientid);
 
     esp_mqtt_client_config_t mqtt_cfg = {
         .uri = s_mqtt_uri,

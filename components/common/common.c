@@ -26,6 +26,7 @@ qs_pb_msg_sensor_1min_info *user_60s_sensor_info;
 qs_pb_msg_sleep_apnea_info *user_sa_sensor_info;
 char last_saved_ssid[32] = {0};
 char last_saved_passwd[64] = {0};
+char last_saved_aws_url[96] = {0};
 MFPData_t 		g_MFPData_t; 	// MFP数据结构体（间隔时间之类的）
 
 void print_nvs_usage()
@@ -88,21 +89,27 @@ static qs_settings_aliyun_t m_aliyun;
 static void read_aliyun_config(void)
 {
 	esp_partition_t *partition;
+	char dev_id[20] = {0};
 	
 	partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "storage");
 
 	if(partition != NULL)
 	{
-		esp_partition_read(partition, 0, &m_aliyun, sizeof(qs_settings_aliyun_t));
-		memcpy(device_info->id, m_aliyun.device_name, strlen(m_aliyun.device_name));
-		//aliyun 参数配置
-		memcpy(device_info->aliyun.device_id, m_aliyun.device_name, strlen(m_aliyun.device_name));
-		memcpy(device_info->aliyun.product_key, m_aliyun.product_key, strlen(m_aliyun.product_key));
-		memcpy(device_info->aliyun.device_secret, m_aliyun.device_secret, strlen(m_aliyun.device_secret));
+		/* AWS 模式：storage 分区偏移 0 处只存 20 字节 DeviceID（\0 结尾字符串） */
+		esp_partition_read(partition, 0, dev_id, sizeof(dev_id));
+		dev_id[sizeof(dev_id) - 1] = '\0';
 
-		printf("Device Name: %s\n", m_aliyun.device_name);
-		printf("Product Key: %s\n", m_aliyun.product_key);
-		printf("Device Secret: %s\n", m_aliyun.device_secret);
+		if (dev_id[0] == '\0' || dev_id[0] == 0xFF)
+		{
+			/* 分区存在但内容为空/未擦除干净：回退到编译期宏，避免空 client_id */
+			ESP_LOGW(TAG, "storage device id empty, fallback to DEVEICE_ID");
+			strncpy(dev_id, DEVEICE_ID, sizeof(dev_id) - 1);
+		}
+
+		memcpy(device_info->id, dev_id, strlen(dev_id));
+		memcpy(device_info->aliyun.device_id, dev_id, strlen(dev_id));
+
+		printf("Device Name: %s\n", dev_id);
 		printf("s11\n");
 	}else
 	{
@@ -130,7 +137,7 @@ static esp_err_t write_aliyun_config(void)
 		return ESP_ERR_NOT_FOUND;
 	}
 
-	//先读回整个4KB扇区，保留90字节三元组以外的数据，再改写三元组
+	//先读回整个4KB扇区，保留DeviceID以外的数据，再改写前20字节
 	uint8_t *sector = (uint8_t *)malloc(SPI_FLASH_SEC_SIZE);
 	if (sector == NULL)
 	{
@@ -146,11 +153,8 @@ static esp_err_t write_aliyun_config(void)
 		return err;
 	}
 
-	qs_settings_aliyun_t *cfg = (qs_settings_aliyun_t *)sector;
-	memset(cfg, 0, sizeof(qs_settings_aliyun_t));
-	strncpy(cfg->product_key,   PRODUCT_KEY,    sizeof(cfg->product_key) - 1);
-	strncpy(cfg->device_name,   DEVEICE_ID,     sizeof(cfg->device_name) - 1);	//id：KSPSBED00010008
-	strncpy(cfg->device_secret, DEVEICE_SECRET, sizeof(cfg->device_secret) - 1);
+	memset(sector, 0, 20);
+	strncpy((char *)sector, DEVEICE_ID, 20 - 1);	// DeviceID写在偏移0处，共20字节
 
 	//flash写入前必须先擦除，只擦三元组所在的第一个4KB扇区
 	err = esp_partition_erase_range(partition, 0, SPI_FLASH_SEC_SIZE);
@@ -169,7 +173,7 @@ static esp_err_t write_aliyun_config(void)
 		return err;
 	}
 
-	ESP_LOGW(TAG, "aliyun triple written to storage: id=%s, key=%s", DEVEICE_ID, PRODUCT_KEY);
+	ESP_LOGW(TAG, "device id written to storage: %s", DEVEICE_ID);
 	return ESP_OK;
 }
 
@@ -238,6 +242,9 @@ void param_config_init(void)
 	memcpy(device_info->wifi.one_key_config.ssid, MY_WIFI_SSID, strlen(MY_WIFI_SSID));
 	memcpy(device_info->wifi.one_key_config.passwd, MY_WIFI_PASSWD, strlen(MY_WIFI_PASSWD));
 
+	//默认 AWS IoT 地址（config_store_to_flash 里首次开机写入 NVS，之后每次开机从 flash 读回）
+	memcpy(device_info->aws_url, MY_AWS_URL, strlen(MY_AWS_URL));
+
 	//5s数据
 	user_5s_sensor_info = (qs_pb_msg_sensor_5sec_info *)malloc(sizeof(qs_pb_msg_sensor_5sec_info));
     memset(user_5s_sensor_info, 0, sizeof(qs_pb_msg_sensor_5sec_info));
@@ -287,12 +294,28 @@ void config_store_to_flash(void)
         {
             ESP_LOGI(TAG, "snore param loaded from flash");
         }
+
+		// AWS IoT 地址与 WiFi 账号同一个 NVS 命名空间（config_cfg），开机从 flash 读回
+		len = sizeof(out_value);
+		err = nvs_get_str(nvs_config_handler, "aws_url", out_value, &len);
+		if (err == ESP_OK && len > 0 && len < sizeof(device_info->aws_url))
+		{
+			memset(device_info->aws_url, 0, sizeof(device_info->aws_url));
+			memcpy(device_info->aws_url, out_value, len);
+			ESP_LOGI(TAG, "aws_url loaded from flash: %s", device_info->aws_url);
+		}
+		else
+		{
+			ESP_LOGW(TAG, "aws_url not in flash, use default: %s", MY_AWS_URL);
+		}
 		// memcpy(device_info->wifi.one_key_config.ssid, "kakakaka", 9);
 		// memcpy(device_info->wifi.one_key_config.passwd, "77885522", 9);
 
 		// 读取成功后同步到last_saved变量
 		strncpy(last_saved_ssid, device_info->wifi.one_key_config.ssid, sizeof(last_saved_ssid));
 		strncpy(last_saved_passwd, device_info->wifi.one_key_config.passwd, sizeof(last_saved_passwd));
+		strncpy(last_saved_aws_url, device_info->aws_url, sizeof(last_saved_aws_url) - 1);
+		last_saved_aws_url[sizeof(last_saved_aws_url) - 1] = '\0';
         printf("In common last_saved_ssid = %s\r\n",last_saved_ssid);
 		ESP_LOGI(TAG, "ssid= %s, passwd = %s", device_info->wifi.one_key_config.ssid, device_info->wifi.one_key_config.passwd); 
 //阿里云三元素每次从.bin文件读取，不再从flash读取
@@ -343,6 +366,7 @@ void config_store_to_flash(void)
 		ESP_LOGI(TAG, "nvs config init now... \n");    //esp32 flash中不存在相应参数，将默认参数存入
 		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiSsid", device_info->wifi.one_key_config.ssid));
 		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiPasswd", device_info->wifi.one_key_config.passwd));
+		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_url", device_info->aws_url));
 
 
 		ESP_LOGI(TAG, "write default snore param to flash...");
@@ -374,7 +398,10 @@ void config_store_to_flash(void)
 
 	strncpy(last_saved_ssid, device_info->wifi.one_key_config.ssid, sizeof(last_saved_ssid));
 	strncpy(last_saved_passwd, device_info->wifi.one_key_config.passwd, sizeof(last_saved_passwd));
+	strncpy(last_saved_aws_url, device_info->aws_url, sizeof(last_saved_aws_url) - 1);
+	last_saved_aws_url[sizeof(last_saved_aws_url) - 1] = '\0';
 	ESP_LOGI(TAG, "ssid= %s, passwd = %s", device_info->wifi.one_key_config.ssid, device_info->wifi.one_key_config.passwd);
+	ESP_LOGI(TAG, "aws_url= %s", device_info->aws_url);
 	ESP_LOGI(TAG, "otaFlag= %d, version = %s", device_info->ota.flag, device_info->ota.running_version);
 }
 

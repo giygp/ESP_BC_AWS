@@ -31,6 +31,9 @@
 
 #define MY_WIFI_SSID                                "keeson-office"//"keeson-office"//"DS" // xmhdesktop
 #define MY_WIFI_PASSWD                              "Smartbed2025@"//"ksn88888"//"ds654321"  // 87632154
+/* AWS IoT 地址默认值：首次开机写入 NVS（config_cfg 命名空间，key=aws_url），之后每次开机从 flash 读取。
+ * BLE 配网(type=3)可通过 cmd.aws_url 下发覆盖，支持 纯域名 / host:port / 完整 mqtts:// URI 三种格式 */
+#define MY_AWS_URL                                  "airykrld1d7awu3.ats.iot.cn-north-1.amazonaws.com.cn"
 #define DEVEICE_ID                                  "KSPSBED00010008"
 /* 涂鸦 IoT（阿里云版）ProductKey，与控制台 ProductID 一致 */
 #define PRODUCT_KEY                                 "ixvaCaIfGla"
@@ -568,6 +571,7 @@ typedef struct
     uint8_t data_up_switch;
     char report[128];
     char id[20];
+    char aws_url[96];                           //AWS IoT 地址（NVS key: aws_url，与 wifiSsid/wifiPasswd 同在 config_cfg）
 } device_info_t;
 
 

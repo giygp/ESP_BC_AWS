@@ -248,6 +248,16 @@ else if (data[0] == 0x22 && data[1]==0x33 && data[2]==0x44)
             memset(device_info->wifi.one_key_config.passwd, 0, 64);
             memcpy(device_info->wifi.one_key_config.passwd, thirdItem->valuestring, strlen(thirdItem->valuestring));
             printf("passwd = %s \n",device_info->wifi.one_key_config.passwd);
+
+            /* APP 配网可选下发 AWS IoT 地址，字段名 aws_url（与 NVS key 一致，便于适配 APP）；
+             * 支持 纯域名 / host:port / 完整 mqtts:// URI；未下发时保留 flash 里的旧值 */
+            thirdItem = cJSON_GetObjectItem(sencondItem, "aws_url");
+            if (thirdItem && cJSON_IsString(thirdItem) && thirdItem->valuestring[0] != '\0')
+            {
+                memset(device_info->aws_url, 0, sizeof(device_info->aws_url));
+                strncpy(device_info->aws_url, thirdItem->valuestring, sizeof(device_info->aws_url) - 1);
+                printf("aws_url = %s \n", device_info->aws_url);
+            }
             if(get_mqtt_status())
             {
                 esp_mqtt_client_stop(client);
