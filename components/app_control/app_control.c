@@ -32,12 +32,15 @@
 #include "use_mfp.h"
 #include "use_ota.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 
 // ==================== 调试配置开关 ====================
 // 量产时将下面的宏改为 0，调试时改为 1
 #define ENABLE_DEBUG_DISPLAY    0   // 1=启用调试显示任务  0=关闭（量产）
 #define ENABLE_PERFORMANCE_MON  0   // 1=启用性能监控任务  0=关闭（量产）
 #define ENABLE_MFP_DETAIL_LOG   0   // 1=启用MFP详细日志  0=仅错误日志（量产）
+// ======================================================
+#define ENABLE_UPLINK_DEBUG     0   // 1=enable uplink debug prints ([SCHED]/[5S_PUB]/[5S_TASK]...) 0=off (production)
 // ======================================================
 
 #define UP_RATIO_60S    12   // 60s上报一次需改为12
@@ -177,6 +180,7 @@ static void report_cli_up(void)   //指令下发
 //蓝牙数据解析
 int ble_data_parser_cb(uint8_t *data)
 {
+    printf("[BLE_RX] enter parser, data=%s, len=%d\n", (char *)data, strlen((char *)data));
 
 #if BLE_TEST
 if(data[0] == 0x11 && data[1]==0x22 && data[2]==0x33)
@@ -220,43 +224,127 @@ else if (data[0] == 0x22 && data[1]==0x33 && data[2]==0x44)
 #endif
 
     {
+        /* BLE MTU 分包重组：App 一条 JSON 报文可能分多次 write 到达，
+         * 先拼接，用花括号配平（忽略字符串内的括号）判断收完再解析 */
+        static char rx_buf[1024];
+        static int rx_len = 0;
+        static int64_t last_frag_us = 0;
+        int64_t now_us = esp_timer_get_time();
+        int in_len = strlen((char *)data);
+
+        if (rx_len > 0 && (now_us - last_frag_us) > 3000000LL) {
+            printf("[BLE_RX] stale fragment timeout, reset (%d bytes)\n", rx_len);
+            rx_len = 0;
+        }
+        last_frag_us = now_us;
+
+        if (in_len <= 0) return 0;
+        if (rx_len + in_len >= (int)sizeof(rx_buf)) {
+            printf("[BLE_RX] buffer overflow, reset\n");
+            rx_len = 0;
+        }
+        memcpy(rx_buf + rx_len, data, in_len);
+        rx_len += in_len;
+        rx_buf[rx_len] = '\0';
+
+        int depth = 0, in_str = 0, esc = 0, valid = 1;
+        for (int i = 0; i < rx_len; i++) {
+            char c = rx_buf[i];
+            if (esc)            { esc = 0; continue; }
+            if (c == '\\')      { esc = 1; continue; }
+            if (c == '"')       { in_str = !in_str; continue; }
+            if (in_str)         continue;
+            if (c == '{')       depth++;
+            else if (c == '}')  depth--;
+            if (depth < 0)      { valid = 0; break; }
+        }
+        if (!in_str && valid && depth == 0 && rx_len > 0) {
+            printf("[BLE_RX] frame complete, total len=%d\n", rx_len);
+            rx_len = 0;   /* consume frame now: even if JSON parse fails below,
+                             do not let garbage poison the next reassembly */
+        } else {
+            printf("[BLE_RX] fragment (len=%d, total=%d), waiting more...\n", in_len, rx_len);
+            return 0;
+        }
+
         cJSON *firstItem = NULL;
         cJSON *sencondItem = NULL;
         cJSON *thirdItem = NULL;
-        firstItem = cJSON_Parse((char *)data);
+        firstItem = cJSON_Parse(rx_buf);
     if (firstItem)
     {
+        rx_len = 0;   /* 帧已消费，下一条命令重新开始拼 */
         sencondItem = cJSON_GetObjectItem(firstItem, "id");
-        if(!sencondItem) return 0;
+        if(!sencondItem) { printf("[PARSE] no 'id' field\n"); return 0; }
         // printf("id = %s\n", sencondItem->valuestring);
-        if(strcmp(sencondItem->valuestring, device_info->id) != 0) return 0;
+        if(strcmp(sencondItem->valuestring, device_info->id) != 0) { printf("[PARSE] id mismatch: rx=%s local=%s\n", sencondItem->valuestring, device_info->id); return 0; }
         sencondItem = cJSON_GetObjectItem(firstItem, "type");
         if(!sencondItem) return 0;
         if(sencondItem->valueint == 3)  // 配网
         {
             sencondItem = cJSON_GetObjectItem(firstItem, "cmd");
-            if(!sencondItem) return 0;
-
-            thirdItem = cJSON_GetObjectItem(sencondItem, "ssid");
-            if(!thirdItem) return 0;
-            memset(device_info->wifi.one_key_config.ssid, 0, 32);
-            memcpy(device_info->wifi.one_key_config.ssid, thirdItem->valuestring, strlen(thirdItem->valuestring));
-            printf("ssid = %s \n",device_info->wifi.one_key_config.ssid);
-
-            thirdItem = cJSON_GetObjectItem(sencondItem, "passwd");
-            if(!thirdItem) return 0;
-            memset(device_info->wifi.one_key_config.passwd, 0, 64);
-            memcpy(device_info->wifi.one_key_config.passwd, thirdItem->valuestring, strlen(thirdItem->valuestring));
-            printf("passwd = %s \n",device_info->wifi.one_key_config.passwd);
+            if(!sencondItem) return 0; 
 
             /* APP 配网可选下发 AWS IoT 地址，字段名 aws_url（与 NVS key 一致，便于适配 APP）；
              * 支持 纯域名 / host:port / 完整 mqtts:// URI；未下发时保留 flash 里的旧值 */
-            thirdItem = cJSON_GetObjectItem(sencondItem, "aws_url");
+            cJSON *awsItem = cJSON_GetObjectItem(sencondItem, "aws_url");
+            int has_aws_url = (awsItem && cJSON_IsString(awsItem) && awsItem->valuestring[0] != '\0');
+
+            /* AWS IoT 业务标志位（string，例 "PS"）：独立解析、独立落盘，
+             * 与 WiFi 配网 / aws_url 完全解耦，后续 5s 等 topic 上报逻辑直接读 device_info->aws_iot */
+            cJSON *iotItem = cJSON_GetObjectItem(sencondItem, "aws_iot");
+            int has_aws_iot = (iotItem && cJSON_IsString(iotItem) && iotItem->valuestring[0] != '\0');
+            int aws_iot_updated = 0;
+            if (has_aws_iot)
+            {
+                memset(device_info->aws_iot, 0, sizeof(device_info->aws_iot));
+                strncpy(device_info->aws_iot, iotItem->valuestring, sizeof(device_info->aws_iot) - 1);
+                save_aws_iot_to_nvs();
+                aws_iot_updated = 1;
+                printf("aws_iot = %s \n", device_info->aws_iot);
+            }
+
+            thirdItem = cJSON_GetObjectItem(sencondItem, "ssid");
             if (thirdItem && cJSON_IsString(thirdItem) && thirdItem->valuestring[0] != '\0')
             {
+                cJSON *passwdItem = cJSON_GetObjectItem(sencondItem, "passwd");
+                if(!passwdItem || !cJSON_IsString(passwdItem) || passwdItem->valuestring[0] == '\0') { printf("[PARSE] has ssid but passwd missing/empty\n"); return 0; }
+
+                memset(device_info->wifi.one_key_config.ssid, 0, 32);
+                strncpy(device_info->wifi.one_key_config.ssid, thirdItem->valuestring, 31);
+                memset(device_info->wifi.one_key_config.passwd, 0, 64);
+                strncpy(device_info->wifi.one_key_config.passwd, passwdItem->valuestring, 63);
+                printf("ssid = %s \n",device_info->wifi.one_key_config.ssid);
+                printf("passwd = %s \n",device_info->wifi.one_key_config.passwd);
+
+                if (has_aws_url)
+                {
+                    memset(device_info->aws_url, 0, sizeof(device_info->aws_url));
+                    strncpy(device_info->aws_url, awsItem->valuestring, sizeof(device_info->aws_url) - 1);
+                    printf("aws_url = %s \n", device_info->aws_url);
+                }
+            }
+            else if (has_aws_url)
+            {
+                /* 只更新 AWS IoT 地址：与 WiFi 配网解耦，不重启 WiFi */
                 memset(device_info->aws_url, 0, sizeof(device_info->aws_url));
-                strncpy(device_info->aws_url, thirdItem->valuestring, sizeof(device_info->aws_url) - 1);
-                printf("aws_url = %s \n", device_info->aws_url);
+                strncpy(device_info->aws_url, awsItem->valuestring, sizeof(device_info->aws_url) - 1);
+                printf("aws_url only = %s \n", device_info->aws_url);
+                use_wifi_update_aws_url_only();
+                cJSON_Delete(firstItem);
+                return 1;
+            }
+            else
+            {
+                if (!aws_iot_updated)
+                {
+                    /* ssid / aws_url / aws_iot 都没有：无效配网请求 */
+                    cJSON_Delete(firstItem);
+                    return 0;
+                }
+                /* 只更新了 aws_iot 标志位：立即返回，不触发 WiFi / MQTT 任何动作 */
+                cJSON_Delete(firstItem);
+                return 1;
             }
             if(get_mqtt_status())
             {
@@ -712,9 +800,10 @@ void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
             //printf("sleep_cycle_len = %d\n",m_sleep_cycle_pb_msg_de->cal_result);
         
             memset(send_json_value,0,1024);
-            sprintf(send_json_value,"{\"id\":\"%s\",\"ts\":%d,\"type\":5,\"report\":\"%s\",\"data\":{\"calResult\":%d,\"startTime\":%d,\"totalSleepTime\":%d,\"sleepEfficiency\":%d,\"sleepQuality\":%d,\"turnoverTimes\":%d,\"sleepLatency\":%d,\"offBedTimes\":%d,\"cRSD\":%d,\"slop1\":%d,\"slop2\":%d,\"osaTimes\":%d,\"avgSA\":%d,\"maxSA\":%d}}",
+            sprintf(send_json_value,"{\"id\":\"%s\",\"ts\":%d,\"type\":5,\"aws_iot\":\"%s\",\"report\":\"%s\",\"data\":{\"calResult\":%d,\"startTime\":%d,\"totalSleepTime\":%d,\"sleepEfficiency\":%d,\"sleepQuality\":%d,\"turnoverTimes\":%d,\"sleepLatency\":%d,\"offBedTimes\":%d,\"cRSD\":%d,\"slop1\":%d,\"slop2\":%d,\"osaTimes\":%d,\"avgSA\":%d,\"maxSA\":%d}}",
                                                                                                         device_info->id,
                                                                                                         device_info->utc.time_stamp,
+                                                                                                        device_info->aws_iot,
                                                                                                         json_report_name,
                                                                                                         m_sleep_cycle_pb_msg_de->cal_result,
                                                                                                         m_sleep_cycle_pb_msg_de->start_time,
@@ -891,9 +980,10 @@ void single_cmd_parse(uint8_t *value, uint16_t len, uint8_t type)
             printf("status_flag = %d\n",m_sa_pb_msg_de->status_flag);
             // memcpy(user_sa_sensor_info, m_sa_pb_msg_de, sizeof(qs_pb_msg_sleep_apnea_info));
             memset(send_json_value,0,1024);
-            sprintf((char *)send_json_value,"{\"id\":\"%s\",\"ts\":%d,\"type\":15,\"data\":{\"status_flag\":%d}}",
+            sprintf((char *)send_json_value,"{\"id\":\"%s\",\"ts\":%d,\"type\":15,\"aws_iot\":\"%s\",\"data\":{\"status_flag\":%d}}",
                                                                                             device_info->id,
                                                                                             device_info->utc.time_stamp,
+                                                                                            device_info->aws_iot,
                                                                                             m_sa_pb_msg_de->status_flag);
             printf("%s\n",send_json_value);
             if(get_mqtt_status())
@@ -1827,9 +1917,10 @@ void check_report_and_up_to_aliyun(void)
                 printf("%s\n",report_name[i]);
                 memset(json_buff, 0, 512);
                 //发送报告名
-                sprintf(json_buff, "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"report\":\"%s\",\"data\":\"%s\"}",
+                sprintf(json_buff, "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"aws_iot\":\"%s\",\"report\":\"%s\",\"data\":\"%s\"}",
                                                                                         device_info->id,
                                                                                         device_info->utc.time_stamp,
+                                                                                        device_info->aws_iot,
                                                                                         report_name[i],
                                                                                         report_name[i]);
                 printf("%s\n",json_buff);                                                                       
@@ -1839,7 +1930,12 @@ void check_report_and_up_to_aliyun(void)
                     if(mqtt_send_mutex == true)
                     {
                         mqtt_send_mutex = false;
+#if ENABLE_UPLINK_DEBUG
+                        int pub_ret = esp_mqtt_client_publish(client, user_sleep_data_publish_topic, (char *)json_buff, strlen((char *)json_buff), 0, 0);
+                        printf("[RPT_PUB] list ret=%d\n", pub_ret);
+#else
                         esp_mqtt_client_publish(client, user_sleep_data_publish_topic, (char *)json_buff, strlen((char *)json_buff), 0, 0);
+#endif
                         //vTaskDelay(1000 / portTICK_PERIOD_MS);
                         mqtt_send_mutex = true;
                     }
@@ -1891,9 +1987,10 @@ void check_report_and_up_to_aliyun(void)
                 //printf("report_time[%d] = %d\n",i,report_time[i]);
                 if(current_time < report_time[i])
                 {
-                    sprintf(json_buff, "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"report\":\"%s\",\"data\":\"%s\"}",
+                    sprintf(json_buff, "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"aws_iot\":\"%s\",\"report\":\"%s\",\"data\":\"%s\"}",
                                                                                         device_info->id,
                                                                                         device_info->utc.time_stamp,
+                                                                                        device_info->aws_iot,
                                                                                         report_name[i],
                                                                                         report_name[i]);
                     printf("%s\n",json_buff);
@@ -1903,9 +2000,16 @@ void check_report_and_up_to_aliyun(void)
                         //if(mqtt_send_mutex == true)
                         {
                             mqtt_send_mutex = false;
+#if ENABLE_UPLINK_DEBUG
+                            int pub_ret2 = esp_mqtt_client_publish(client, user_sleep_data_publish_topic, (char *)json_buff, strlen((char *)json_buff), 0, 0);
+#else
                             esp_mqtt_client_publish(client, user_sleep_data_publish_topic, (char *)json_buff, strlen((char *)json_buff), 0, 0);
+#endif
                             vTaskDelay(1000 / portTICK_PERIOD_MS);
                             mqtt_send_mutex = true;
+#if ENABLE_UPLINK_DEBUG
+                            printf("[RPT_PUB] new ret=%d\n", pub_ret2);
+#endif
                         }
                     }
 
@@ -2066,6 +2170,7 @@ void real_data_up_task(void *pv)
 {
     uint8_t* temp = (uint8_t*) malloc(512);  //缩减1024
     if (temp == NULL) {
+        printf("[5S_TASK] malloc 512 fail, task exit\n");
         vTaskDelete(NULL);
         return;
     }
@@ -2092,9 +2197,10 @@ void real_data_up_task(void *pv)
         {
             memset(temp, 0, 512);
             /* ts：ESP 上报时刻；data.sensor_ts：传感器侧该条 5s 包时间戳，供云端对齐业务时间 */
-            sprintf((char *)temp,"{\"id\":\"%s\",\"ts\":%d,\"type\":1,\"data\":{\"sensor_ts\":%d,\"heart\":%d,\"breath\":%d,\"status\":[%d,%d,%d,%d,%d]}}",
+            sprintf((char *)temp,"{\"id\":\"%s\",\"ts\":%d,\"type\":1,\"aws_iot\":\"%s\",\"data\":{\"sensor_ts\":%d,\"heart\":%d,\"breath\":%d,\"status\":[%d,%d,%d,%d,%d]}}",
                                                                                                             device_info->id,
                                                                                                             device_info->utc.time_stamp,
+                                                                                                            device_info->aws_iot,
                                                                                                             (int)user_5s_sensor_info->timestamp,
                                                                                                             user_5s_sensor_info->heartbeat,
                                                                                                             user_5s_sensor_info->breathRate,
@@ -2110,9 +2216,27 @@ void real_data_up_task(void *pv)
                 if(mqtt_send_mutex == true)
                 {
                     mqtt_send_mutex = false;
+#if ENABLE_UPLINK_DEBUG
+                    int pub_ret = esp_mqtt_client_publish(client, user_5s_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
+                    printf("[5S_PUB] sent ret=%d len=%d\n", pub_ret, (int)strlen((char *)temp));
+#else
                     esp_mqtt_client_publish(client, user_5s_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
+#endif
                     mqtt_send_mutex = true;
                 }
+                else
+                {
+#if ENABLE_UPLINK_DEBUG
+                    printf("[5S_PUB] skip: send mutex busy\n");
+#endif
+                }
+            }
+            else
+            {
+#if ENABLE_UPLINK_DEBUG
+                printf("[5S_PUB] gate closed: mqtt=%d upOn=%d sleepUp=%d sensorOta=%d\n",
+                       get_mqtt_status(), device_info->data_up_switch, sleep_up_flag, sensor_upgrade_flag);
+#endif
             }
 //传感器升级时蓝牙不上传实时数据
             if(get_ble_status() && device_info->data_up_switch && sensor_upgrade_flag == 0)
@@ -2151,9 +2275,10 @@ void real_data_up_task(void *pv)
              */            
                 memset(temp, 0, 512);
                 /* ts：ESP 上报时刻；data.sensor_ts：传感器侧该条 60s 包时间戳 */
-                sprintf((char *)temp,"{\"id\":\"%s\",\"ts\":%d,\"type\":2,\"data\":{\"sensor_ts\":%d,\"bed\":%d,\"heart\":%d,\"breath\":%d,\"Mmin\":%d,\"Mmean\":%d,\"NSD\":%d,\"NPD\":%d,\"SBP\":%d,\"DBP\":%d}}",
+                sprintf((char *)temp,"{\"id\":\"%s\",\"ts\":%d,\"type\":2,\"aws_iot\":\"%s\",\"data\":{\"sensor_ts\":%d,\"bed\":%d,\"heart\":%d,\"breath\":%d,\"Mmin\":%d,\"Mmean\":%d,\"NSD\":%d,\"NPD\":%d,\"SBP\":%d,\"DBP\":%d}}",
                                                                                                                 device_info->id,
                                                                                                                 device_info->utc.time_stamp,
+                                                                                                                    device_info->aws_iot,
                                                                                                                 (int)user_60s_sensor_info->timestamp,
                                                                                                                 user_60s_sensor_info->on_off_bed,
                                                                                                                 user_60s_sensor_info->heartbeat,
@@ -2170,9 +2295,14 @@ void real_data_up_task(void *pv)
             {
                 if(mqtt_send_mutex == true)
                 {
+#if ENABLE_UPLINK_DEBUG
+                    int pub_ret60 = esp_mqtt_client_publish(client, user_60s_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
+                    printf("[60S_PUB] sent ret=%d len=%d\n", pub_ret60, (int)strlen((char *)temp));
+#else
                     mqtt_send_mutex = false;
                     esp_mqtt_client_publish(client, user_60s_data_publish_topic, (char *)temp, strlen((char *)temp), 0, 0);
                     mqtt_send_mutex = true;
+#endif
                 }
             
             }
@@ -2288,18 +2418,53 @@ void test_task1(void)
 TaskHandle_t utc_get_task_handle = NULL;
 TaskHandle_t real_data_up_task_handle = NULL;
 TaskHandle_t report_data_up_task_handle = NULL;
+
+#if ENABLE_UPLINK_DEBUG
+/* Debug only: one-line snapshot of every report gate + heap state.
+ * Called from Task_scheduling so it still prints when parked in OTA wait. */
+static void sched_debug_snapshot(const char *tag)
+{
+    printf("[SCHED%s] mode=%d utc=%d f5s=%d wifi=%d mqtt=%d ota=%d sensorOta=%d sleepUp=%d upOn=%d mtx=%d heap=%u int=%u largest=%u dram=%u\n",
+           tag,
+           (int)get_mode_flag_config(),
+           (int)device_info->utc.flag,
+           (int)get_5s_flag,
+           (int)get_wifi_status(),
+           (int)get_mqtt_status(),
+           (int)ota_now_flag,
+           (int)sensor_upgrade_flag,
+           (int)sleep_up_flag,
+           (int)device_info->data_up_switch,
+           (int)mqtt_send_mutex,
+           (unsigned)esp_get_free_heap_size(),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+}
+#endif
+
 void Task_scheduling(void *pv)
 {
     //static uint8_t s_real_data_up_task_flag = 0;
     //static uint8_t s_report_data_up_task = 0;
     static uint8_t s_5s_Cnt = 115;
     static uint8_t s_1s_Cnt = 5;
+#if ENABLE_UPLINK_DEBUG
+    static uint8_t s_dbg_snap_cnt = 0;
+    static uint8_t s_ota_wait_dbg = 0;
+#endif
     //xTaskCreatePinnedToCore(utc_get_task, "utc_get", 1024*5, NULL, 3, &utc_get_task_handle, 1);
     vTaskDelay(10000 / portTICK_PERIOD_MS);     //10s 初始化时间、版本号、传感器 ：old：5s
     while(1)
     {
         while(get_ota_now_flag()==1)
         {
+#if ENABLE_UPLINK_DEBUG
+            if (++s_ota_wait_dbg >= 5) {
+                s_ota_wait_dbg = 0;
+                sched_debug_snapshot("-OTAWAIT");
+            }
+#endif
             vTaskDelay(1000 / portTICK_PERIOD_MS);
         }
     //实时数据上报与报告上报可能落在同一次循环。先创建报告任务，避免 6KB 实时任务先拿走内部 RAM 里最后一块连续空间。
@@ -2316,15 +2481,19 @@ void Task_scheduling(void *pv)
     {
         if(device_info->utc.flag == true && get_5s_flag == true)
         {
-            BaseType_t report_task_ok;
             set_mode_flag_config(2);
             s_5s_Cnt=0;
-            report_task_ok = xTaskCreatePinnedToCore(report_data_up_task, "report_data_up", 1024*4, NULL, 10, &report_data_up_task_handle, 1);
-            printf("report_data_up create %s heap=%u internal=%u largest=%u\n",
+#if ENABLE_UPLINK_DEBUG
+            BaseType_t report_task_ok = xTaskCreatePinnedToCore(report_data_up_task, "report_data_up", 1024*4, NULL, 10, &report_data_up_task_handle, 1);
+            printf("report_data_up create %s heap=%u internal=%u largest=%u dram=%u\n",
                    (report_task_ok == pdPASS) ? "ok" : "fail",
                    (unsigned)esp_get_free_heap_size(),
                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+#else
+            xTaskCreatePinnedToCore(report_data_up_task, "report_data_up", 1024*4, NULL, 10, &report_data_up_task_handle, 1);
+#endif
         }else{
             s_5s_Cnt = 115; // 延迟30s
             printf("report_data_up wait utc=%d get_5s=%d\n", device_info->utc.flag, get_5s_flag);
@@ -2333,10 +2502,26 @@ void Task_scheduling(void *pv)
     }
     if(create_real)
     {
+#if ENABLE_UPLINK_DEBUG
+        BaseType_t ok = xTaskCreatePinnedToCore(real_data_up_task, "real_data_up", 1024*6, NULL, 4, &real_data_up_task_handle, 1);
+        printf("[5S_TASK] create real_data_up: %s, heap=%u internal=%u largest=%u dram=%u\n",
+               (ok == pdPASS) ? "ok" : "FAIL",
+               (unsigned)esp_get_free_heap_size(),
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+#else
         xTaskCreatePinnedToCore(real_data_up_task, "real_data_up", 1024*6, NULL, 4, &real_data_up_task_handle, 1);
+#endif
     }
     vTaskDelay(1000 / portTICK_PERIOD_MS);
     s_1s_Cnt++;
+#if ENABLE_UPLINK_DEBUG
+    if (++s_dbg_snap_cnt >= 30) {
+        s_dbg_snap_cnt = 0;
+        sched_debug_snapshot("");
+    }
+#endif
     //printf("s_5s_Cnt:%d\n",s_5s_Cnt);
     }
 }
@@ -2468,7 +2653,7 @@ void handle_snore_trigger(bool is_demo)
             memset(send_json_value, 0, sizeof(send_json_value));
             
             // 构建 JSON 字符串
-            sprintf(send_json_value, "{\"id\":\"%s\",\"ts\":%d,\"type\":16,\"report\":\"snore_param\",\"data\":{"
+            sprintf(send_json_value, "{\"id\":\"%s\",\"ts\":%d,\"type\":16,\"aws_iot\":\"%s\",\"report\":\"snore_param\",\"data\":{"
                                       "\"triggered_flag\":%d,"
                                       "\"triggered_flag_demo\":%d,"
                                       "\"upHoldTime\":%d,"
@@ -2480,6 +2665,7 @@ void handle_snore_trigger(bool is_demo)
                                       "\"isIntervening\":%d}}",             
                                         device_info->id,
                                         device_info->utc.time_stamp,
+                                        device_info->aws_iot,
                                         device_info->snore->snore_state.triggered_flag,                  
                                         device_info->snore->snore_state.triggered_flag_demo,
                                         params->up_hold_time_s,
@@ -2530,7 +2716,7 @@ void handle_snore_trigger(bool is_demo)
                 memset(send_json_value, 0, sizeof(send_json_value));
                 
                 // 构建 JSON 字符串
-                sprintf(send_json_value, "{\"id\":\"%s\",\"ts\":%d,\"type\":16,\"report\":\"snore_param\",\"data\":{"
+                sprintf(send_json_value, "{\"id\":\"%s\",\"ts\":%d,\"type\":16,\"aws_iot\":\"%s\",\"report\":\"snore_param\",\"data\":{"
                                         "\"triggered_flag\":%d,"
                                         "\"triggered_flag_demo\":%d,"
                                         "\"upHoldTime\":%d,"
@@ -2542,6 +2728,7 @@ void handle_snore_trigger(bool is_demo)
                                         "\"isIntervening\":%d}}",             
                                         device_info->id,
                                         device_info->utc.time_stamp,
+                                        device_info->aws_iot,
                                         device_info->snore->snore_state.triggered_flag,                  
                                         device_info->snore->snore_state.triggered_flag_demo,
                                         params->up_hold_time_s,
@@ -2960,7 +3147,7 @@ static int publish_current_snore_param(void)
         return -1;
     }
     memset(send_json_value, 0, 512);
-    sprintf(send_json_value, "{\"id\":\"%s\",\"ts\":%d,\"type\":16,\"report\":\"snore_param\",\"data\":{"
+    sprintf(send_json_value, "{\"id\":\"%s\",\"ts\":%d,\"type\":16,\"aws_iot\":\"%s\",\"report\":\"snore_param\",\"data\":{"
                             "\"triggered_flag\":%d,"
                             "\"triggered_flag_demo\":%d,"
                             "\"upHoldTime\":%d,"
@@ -2972,6 +3159,7 @@ static int publish_current_snore_param(void)
                             "\"isIntervening\":%d}}",
                             device_info->id,
                             device_info->utc.time_stamp,
+                            device_info->aws_iot,
                             device_info->snore->snore_state.triggered_flag,
                             device_info->snore->snore_state.triggered_flag_demo,
                             device_info->snore->snore_parameters.up_hold_time_s,

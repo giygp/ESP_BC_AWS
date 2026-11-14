@@ -626,9 +626,10 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                                 else{
 
                                     //发送报告名test
-                                    sprintf(temp, "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"report\":\"%s\",\"data\":\"%s\"}",
+                                    sprintf(temp, "{\"id\":\"%s\",\"ts\":%d,\"type\":4,\"aws_iot\":\"%s\",\"report\":\"%s\",\"data\":\"%s\"}",
                                                                                         device_info->id,
                                                                                         device_info->utc.time_stamp,
+                                                                                        device_info->aws_iot,
                                                                                         &secondItem->valuestring[7],
                                                                                         &secondItem->valuestring[7]);
                                     printf("%s\n",temp);
@@ -956,7 +957,10 @@ void aws_mqtt_server(void)
         .client_key_pem = (const char *)s_aws_dev_key,
         /* 一包睡眠数据压缩后仍可能超过 1KB。缓冲加大后整包一次写出。 */
         .buffer_size = 4096,
-        .task_stack = 1024 * 20,
+        /* 20KB -> 12KB: mqtt task HWM measured ~8.6KB used. Frees 8KB internal
+         * DRAM permanently so the 6KB real_data_up task stack can always be
+         * allocated after provisioning mqtt stop/start heap churn. */
+        .task_stack = 1024 * 12,
         /* 高于串口解析任务(5)，避免补发 printf/组包把 TLS 握手饿死 */
         .task_prio = 12,
         .keepalive = 300,
@@ -984,6 +988,36 @@ void use_wifi_mqtt_init_and_start_after_time_sync(void)
     esp_err_t err = esp_mqtt_client_start(client);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_mqtt_client_start: %s", esp_err_to_name(err));
+    }
+}
+
+void use_wifi_update_aws_url_only(void)
+{
+    nvs_handle nvs_config_handler;
+    esp_err_t err = nvs_open("config_cfg", NVS_READWRITE, &nvs_config_handler);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "aws_url update: nvs_open failed: %s", esp_err_to_name(err));
+        return;
+    }
+    err = nvs_set_str(nvs_config_handler, "aws_url", device_info->aws_url);
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs_config_handler);
+    }
+    nvs_close(nvs_config_handler);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "aws_url update: save failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    strncpy(last_saved_aws_url, device_info->aws_url, sizeof(last_saved_aws_url) - 1);
+    last_saved_aws_url[sizeof(last_saved_aws_url) - 1] = '\0';
+    ESP_LOGI(TAG, "aws_url updated to flash: %s", device_info->aws_url);
+
+    if (get_wifi_status() == WIFI_STATUS_CONNECTED) {
+        /* WiFi 不动，直接用新地址重建 MQTT 客户端并重连 */
+        use_wifi_mqtt_init_and_start_after_time_sync();
+    } else {
+        ESP_LOGW(TAG, "wifi not connected, mqtt will use new aws_url after network ready");
     }
 }
 

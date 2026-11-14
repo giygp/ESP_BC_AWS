@@ -64,6 +64,27 @@ void set_one_key_config_wifi_status(uint8_t value)
 	device_info->wifi.one_key_config.flag = value;
 }
 
+/* 单独保存 aws_iot 标志位到 NVS（config_cfg/aws_iot），与 WiFi 配网 / aws_url 链路解耦 */
+void save_aws_iot_to_nvs(void)
+{
+	nvs_handle nvs_config_handler;
+	esp_err_t err = nvs_open("config_cfg", NVS_READWRITE, &nvs_config_handler);
+	if (err != ESP_OK) {
+		ESP_LOGE(TAG, "aws_iot save: nvs_open failed: %s", esp_err_to_name(err));
+		return;
+	}
+	err = nvs_set_str(nvs_config_handler, "aws_iot", device_info->aws_iot);
+	if (err == ESP_OK) {
+		err = nvs_commit(nvs_config_handler);
+	}
+	nvs_close(nvs_config_handler);
+	if (err != ESP_OK) {
+		ESP_LOGE(TAG, "aws_iot save failed: %s", esp_err_to_name(err));
+	} else {
+		ESP_LOGI(TAG, "aws_iot saved: %s", device_info->aws_iot);
+	}
+}
+
 uint8_t get_ble_status(void)
 {
 	return device_info->ble->flag;
@@ -308,6 +329,21 @@ void config_store_to_flash(void)
 		{
 			ESP_LOGW(TAG, "aws_url not in flash, use default: %s", MY_AWS_URL);
 		}
+
+		/* AWS IoT 业务标志位（string，例 "PS"）：单独读回，缺失时置空 */
+		len = sizeof(out_value);
+		err = nvs_get_str(nvs_config_handler, "aws_iot", out_value, &len);
+		if (err == ESP_OK && len > 0 && len < sizeof(device_info->aws_iot))
+		{
+			memset(device_info->aws_iot, 0, sizeof(device_info->aws_iot));
+			memcpy(device_info->aws_iot, out_value, len);
+			ESP_LOGI(TAG, "aws_iot loaded from flash: %s", device_info->aws_iot);
+		}
+		else
+		{
+			memset(device_info->aws_iot, 0, sizeof(device_info->aws_iot));
+			ESP_LOGW(TAG, "aws_iot not in flash, use empty");
+		}
 		// memcpy(device_info->wifi.one_key_config.ssid, "kakakaka", 9);
 		// memcpy(device_info->wifi.one_key_config.passwd, "77885522", 9);
 
@@ -367,6 +403,7 @@ void config_store_to_flash(void)
 		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiSsid", device_info->wifi.one_key_config.ssid));
 		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "wifiPasswd", device_info->wifi.one_key_config.passwd));
 		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_url", device_info->aws_url));
+		ESP_ERROR_CHECK(nvs_set_str(nvs_config_handler, "aws_iot", device_info->aws_iot));
 
 
 		ESP_LOGI(TAG, "write default snore param to flash...");

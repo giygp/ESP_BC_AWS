@@ -22,4 +22,10 @@ void initialize_wifi(void);
  */
 void use_wifi_mqtt_init_and_start_after_time_sync(void);
 
+/**
+ * 单独更新 AWS IoT 地址：写 NVS(config_cfg/aws_url)，WiFi 已连时就地重建 MQTT 客户端。
+ * 不触碰 WiFi 连接（与 BLE 配网路径解耦）。
+ */
+void use_wifi_update_aws_url_only(void);
+
 #endif 

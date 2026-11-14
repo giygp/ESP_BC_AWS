@@ -1,7 +1,7 @@
 {
   "C_Cpp.intelliSenseEngine": "Tag Parser",
   "idf.flashType": "UART",
-  "idf.port": "COM18",
+  "idf.port": "COM19",
   "files.associations": {
     "esp_adc_cal.h": "c",
     "esp_log.h": "c",

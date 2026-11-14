@@ -34,6 +34,7 @@
 /* AWS IoT 地址默认值：首次开机写入 NVS（config_cfg 命名空间，key=aws_url），之后每次开机从 flash 读取。
  * BLE 配网(type=3)可通过 cmd.aws_url 下发覆盖，支持 纯域名 / host:port / 完整 mqtts:// URI 三种格式 */
 #define MY_AWS_URL                                  "airykrld1d7awu3.ats.iot.cn-north-1.amazonaws.com.cn"
+                                                //   a1rykrdld7awu3.ats.iot.cn-north-1.amazonaws.com.cn
 #define DEVEICE_ID                                  "KSPSBED00010008"
 /* 涂鸦 IoT（阿里云版）ProductKey，与控制台 ProductID 一致 */
 #define PRODUCT_KEY                                 "ixvaCaIfGla"
@@ -572,6 +573,7 @@ typedef struct
     char report[128];
     char id[20];
     char aws_url[96];                           //AWS IoT 地址（NVS key: aws_url，与 wifiSsid/wifiPasswd 同在 config_cfg）
+    char aws_iot[16];                           //AWS IoT 业务标志位（string，例 "PS"；NVS key: aws_iot，供 5s 等 topic 上报逻辑读取）
 } device_info_t;
 
 
@@ -585,4 +587,5 @@ uint8_t get_mqtt_status(void);
 void set_mqtt_status(uint8_t value);
 uint8_t get_one_key_config_wifi_status(void);
 void set_one_key_config_wifi_status(uint8_t value);
+void save_aws_iot_to_nvs(void);
 #endif
